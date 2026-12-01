@@ -24,7 +24,7 @@ export const EVENT = {
   subtitle: "1st Anniversary · December 2026",
   // true  = projector shows names + bars live while voting
   // false = projector shows only the vote count until you press Reveal (more suspense)
-  showNamesWhileVoting: true,
+  showNamesWhileVoting: false,
   // seconds of drumroll before the winner appears
   drumrollSeconds: 4,
 };
