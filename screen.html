@@ -83,7 +83,7 @@ function render() {
   stage.append(el("div", "big-emoji", a.emoji), el("h1", null, a.name), el("p", "q", a.question));
   if (state.phase === "closed") stage.appendChild(el("p", "q", "🔒 Voting closed"));
 
-  if (EVENT.showNamesWhileVoting || state.phase === "closed") {
+  if (EVENT.showNamesWhileVoting) {
     const bars = el("div", "bars");
     const max = ranking[0]?.count || 1;
     for (const r of ranking.slice(0, 6)) {
@@ -96,7 +96,7 @@ function render() {
     if (!ranking.length) bars.appendChild(el("p", "q pulse", "Waiting for the first vote…"));
     stage.appendChild(bars);
   } else {
-    stage.append(el("div", "votes-big", totalVotes), el("p", "q", "votes so far"));
+    stage.append(el("div", "votes-big", totalVotes), el("p", "q", "votes polled so far"));
   }
 }
 
