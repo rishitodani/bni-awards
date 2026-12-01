@@ -1,0 +1,154 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Screen · Members' Choice Awards</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="screen">
+  <header>
+    <div class="chapter" id="chapter">BNI Dynamic</div>
+    <div class="count" id="headCount"></div>
+  </header>
+  <div class="stage" id="stage"></div>
+</div>
+<canvas id="confetti"></canvas>
+<div class="signin-bar">
+  <button id="signinBtn" hidden>Sign in (admin) to show live results</button>
+  <div id="authStatus" class="small" style="color:#fff;text-align:center"></div>
+</div>
+
+<script type="module">
+import { EVENT } from "./config.js";
+import { AWARD_BY_ID, NAME_BY_ID } from "./data.js";
+import { db, stateRef, requireAdmin, onSnapshot, collection, query, where, tally } from "./firebase.js";
+
+const $ = (id) => document.getElementById(id);
+$("chapter").textContent = EVENT.chapter;
+const joinUrl = location.origin + location.pathname.replace(/screen\.html$/, "");
+
+let state = { phase: "idle" };
+let joined = 0;
+let ranking = [];
+let totalVotes = 0;
+let stopVotes = null;
+let votesFor = null;
+let revealKey = null;
+
+const el = (tag, cls, text) => { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; };
+
+requireAdmin($("signinBtn"), $("authStatus"), () => {
+  onSnapshot(stateRef, (snap) => {
+    state = snap.exists() ? snap.data() : { phase: "idle" };
+    watchVotes(state.phase !== "idle" ? state.awardId : null);
+    render();
+  });
+  onSnapshot(collection(db, "voters"), (snap) => { joined = snap.size; render(); });
+});
+
+function watchVotes(awardId) {
+  if (awardId === votesFor) return;
+  if (stopVotes) stopVotes();
+  votesFor = awardId; ranking = []; totalVotes = 0; stopVotes = null;
+  if (!awardId) return;
+  stopVotes = onSnapshot(query(collection(db, "votes"), where("awardId", "==", awardId)), (snap) => {
+    ranking = tally(snap); totalVotes = snap.size;
+    if (state.phase !== "reveal") render();
+  });
+}
+
+function render() {
+  const stage = $("stage");
+  const a = AWARD_BY_ID[state.awardId];
+  $("headCount").textContent = state.phase === "idle" ? `${joined} joined` : `${totalVotes} of ${joined} voted`;
+
+  if (state.phase === "reveal" && a) {
+    const key = state.awardId + "|" + (state.ts?.seconds || "");
+    if (key !== revealKey) { revealKey = key; reveal(a); }
+    return;
+  }
+  revealKey = null;
+  stage.textContent = "";
+
+  if (state.phase === "idle" || !a) {
+    stage.append(el("div", "big-emoji", "🏆"), el("h1", null, EVENT.title), el("p", "q", EVENT.subtitle));
+    const box = el("div", "qr-box"); const qr = document.createElement("img");
+    qr.src = "qr.svg"; qr.alt = "QR code to vote"; qr.width = 320; qr.height = 320; box.appendChild(qr); stage.appendChild(box);
+    stage.appendChild(el("div", "join-url", "Scan to vote · " + joinUrl));
+    return;
+  }
+
+  stage.append(el("div", "big-emoji", a.emoji), el("h1", null, a.name), el("p", "q", a.question));
+  if (state.phase === "closed") stage.appendChild(el("p", "q", "🔒 Voting closed"));
+
+  if (EVENT.showNamesWhileVoting || state.phase === "closed") {
+    const bars = el("div", "bars");
+    const max = ranking[0]?.count || 1;
+    for (const r of ranking.slice(0, 6)) {
+      const row = el("div", "bar-row");
+      const track = el("div", "bar-track"); const fill = el("div", "bar-fill");
+      fill.style.width = (r.count / max) * 100 + "%"; track.appendChild(fill);
+      row.append(el("div", "name", NAME_BY_ID[r.id] || r.id), track, el("div", "num", r.count));
+      bars.appendChild(row);
+    }
+    if (!ranking.length) bars.appendChild(el("p", "q pulse", "Waiting for the first vote…"));
+    stage.appendChild(bars);
+  } else {
+    stage.append(el("div", "votes-big", totalVotes), el("p", "q", "votes so far"));
+  }
+}
+
+function reveal(a) {
+  const stage = $("stage");
+  let n = EVENT.drumrollSeconds;
+  const tick = () => {
+    if (revealKey === null) return;            // admin moved on
+    stage.textContent = "";
+    if (n > 0) {
+      stage.append(el("div", "winner-label", "And the " + a.name + " goes to…"), el("div", "drum", n));
+      n--; setTimeout(tick, 1000); return;
+    }
+    const top = ranking[0]?.count || 0;
+    const winners = ranking.filter((r) => r.count === top && top > 0).map((r) => NAME_BY_ID[r.id] || r.id);
+    stage.append(
+      el("div", "big-emoji", a.emoji),
+      el("div", "winner-label", winners.length > 1 ? "It's a tie!" : "Winner"),
+      el("div", "winner-name", winners.length ? winners.join(" & ") : "No votes"),
+      el("div", "winner-award", a.name),
+      el("div", "winner-line", a.appreciation),
+    );
+    if (winners.length) confetti();
+  };
+  tick();
+}
+
+// ---- simple confetti ----
+function confetti() {
+  const c = $("confetti"), ctx = c.getContext("2d");
+  c.width = innerWidth; c.height = innerHeight;
+  const colors = ["#cf2030", "#ff5a67", "#e8b931", "#ffffff", "#f5d77a"];
+  const parts = Array.from({ length: 260 }, () => ({
+    x: Math.random() * c.width, y: -20 - Math.random() * c.height * 0.6,
+    w: 6 + Math.random() * 8, h: 8 + Math.random() * 10,
+    vy: 2 + Math.random() * 4, vx: -2 + Math.random() * 4,
+    r: Math.random() * Math.PI, vr: -0.2 + Math.random() * 0.4,
+    col: colors[(Math.random() * colors.length) | 0],
+  }));
+  const end = Date.now() + 7000;
+  (function frame() {
+    ctx.clearRect(0, 0, c.width, c.height);
+    for (const p of parts) {
+      p.x += p.vx; p.y += p.vy; p.r += p.vr;
+      if (p.y > c.height && Date.now() < end) { p.y = -20; p.x = Math.random() * c.width; }
+      ctx.save(); ctx.translate(p.x, p.y); ctx.rotate(p.r); ctx.fillStyle = p.col;
+      ctx.fillRect(-p.w / 2, -p.h / 2, p.w, p.h); ctx.restore();
+    }
+    if (parts.some((p) => p.y < c.height + 20)) requestAnimationFrame(frame);
+    else ctx.clearRect(0, 0, c.width, c.height);
+  })();
+}
+</script>
+</body>
+</html>

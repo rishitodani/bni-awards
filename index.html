@@ -1,0 +1,188 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Vote · BNI Dynamic Members' Choice Awards</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="brand"><b id="chapter">BNI Dynamic</b><span id="title">Members' Choice Awards</span></div>
+
+<div class="wrap">
+  <div class="card" id="loading"><p class="pulse">Connecting…</p></div>
+
+  <!-- Step 1: who are you -->
+  <div class="card" id="whoCard" hidden>
+    <h2>Welcome! 👋</h2>
+    <p>First, tell us who you are. You can join from one phone only, and you can't vote for yourself.</p>
+    <label for="whoSelect">Your name</label>
+    <select id="whoSelect"><option value="">Select your name…</option></select>
+    <button id="whoBtn" disabled>Join voting</button>
+    <div class="err" id="whoErr"></div>
+  </div>
+
+  <!-- Step 2: waiting / voting / done -->
+  <div id="mainArea" hidden>
+    <p class="small">Voting as <b id="meName"></b></p>
+
+    <div class="card" id="waitCard">
+      <div class="emoji">⏳</div>
+      <h2>Get ready</h2>
+      <p id="waitText" class="pulse">Waiting for the next award to open…</p>
+    </div>
+
+    <div class="card" id="voteCard" hidden>
+      <div class="emoji" id="awEmoji"></div>
+      <h2 id="awName"></h2>
+      <p id="awQuestion"></p>
+      <label for="voteSelect">Your choice</label>
+      <select id="voteSelect"><option value="">Select a member…</option></select>
+      <button id="voteBtn" disabled>Submit vote</button>
+      <div class="err" id="voteErr"></div>
+    </div>
+
+    <div class="card" id="doneCard" hidden>
+      <div class="emoji">✅</div>
+      <p class="ok">Vote recorded!</p>
+      <p>Watch the screen for live results.</p>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { EVENT } from "./config.js";
+import { AWARD_BY_ID, MEMBERS, slug } from "./data.js";
+import {
+  db, ensureAnonymous, stateRef, doc, getDoc, setDoc, onSnapshot,
+  collection, serverTimestamp,
+} from "./firebase.js";
+
+const $ = (id) => document.getElementById(id);
+$("chapter").textContent = EVENT.chapter;
+$("title").textContent = EVENT.title;
+
+const KEY = "bniVoterId";
+let round = 0;          // bumped by admin "Reset everything", so old test votes don't block real ones
+const votedKey = (a) => `bniVoted_${round}_${a}`;
+let me = null;          // voterId
+let uid = null;
+let current = null;     // current award id when voting
+
+function fillOptions(select, names) {
+  for (const n of names) {
+    const o = document.createElement("option");
+    o.value = slug(n); o.textContent = n;
+    select.appendChild(o);
+  }
+}
+
+async function start() {
+  try {
+    uid = (await ensureAnonymous()).uid;
+  } catch (e) {
+    $("loading").innerHTML = "";
+    const p = document.createElement("p");
+    p.className = "err";
+    p.textContent = "Could not connect. Check your internet and reload. (" + e.message + ")";
+    $("loading").appendChild(p);
+    return;
+  }
+
+  // Already joined on this phone?
+  const saved = localStorage.getItem(KEY);
+  if (saved) {
+    const snap = await getDoc(doc(db, "voters", saved)).catch(() => null);
+    if (snap && snap.exists() && snap.data().uid === uid) { me = saved; return enterMain(); }
+    localStorage.removeItem(KEY);
+  }
+  showWho();
+}
+
+function showWho() {
+  $("loading").hidden = true;
+  $("whoCard").hidden = false;
+  fillOptions($("whoSelect"), MEMBERS);
+
+  // Grey out names already joined
+  onSnapshot(collection(db, "voters"), (snap) => {
+    const taken = new Set(snap.docs.map((d) => d.id));
+    for (const o of $("whoSelect").options) {
+      if (!o.value) continue;
+      o.disabled = taken.has(o.value);
+      o.textContent = o.disabled ? o.textContent.replace(/ \(joined\)$/, "") + " (joined)" : o.textContent.replace(/ \(joined\)$/, "");
+    }
+  });
+
+  $("whoSelect").onchange = () => { $("whoBtn").disabled = !$("whoSelect").value; };
+  $("whoBtn").onclick = async () => {
+    const id = $("whoSelect").value;
+    if (!id) return;
+    $("whoBtn").disabled = true; $("whoErr").textContent = "";
+    try {
+      await setDoc(doc(db, "voters", id), { uid, ts: serverTimestamp() });
+      me = id; localStorage.setItem(KEY, id);
+      enterMain();
+    } catch (e) {
+      $("whoErr").textContent = "This name has already joined on another phone. Please ask the VP to release it.";
+      $("whoBtn").disabled = false;
+    }
+  };
+}
+
+function enterMain() {
+  $("loading").hidden = true;
+  $("whoCard").hidden = true;
+  $("mainArea").hidden = false;
+  $("meName").textContent = MEMBERS.find((n) => slug(n) === me) || me;
+  fillOptions($("voteSelect"), MEMBERS.filter((n) => slug(n) !== me));
+  $("voteSelect").onchange = () => { $("voteBtn").disabled = !$("voteSelect").value; };
+  $("voteBtn").onclick = submitVote;
+
+  onSnapshot(stateRef, (snap) => {
+    const s = snap.exists() ? snap.data() : { phase: "idle" };
+    round = s.round || 0;
+    const show = (id) => ["waitCard", "voteCard", "doneCard"].forEach((c) => ($(c).hidden = c !== id));
+
+    if (s.phase === "voting" && AWARD_BY_ID[s.awardId]) {
+      current = s.awardId;
+      if (localStorage.getItem(votedKey(current))) return show("doneCard");
+      const a = AWARD_BY_ID[current];
+      $("awEmoji").textContent = a.emoji;
+      $("awName").textContent = a.name;
+      $("awQuestion").textContent = a.question;
+      $("voteSelect").value = ""; $("voteBtn").disabled = true; $("voteErr").textContent = "";
+      return show("voteCard");
+    }
+    current = null;
+    $("waitText").textContent =
+      s.phase === "closed" || s.phase === "reveal"
+        ? "Voting for this award is closed. Eyes on the screen! 🎉"
+        : "Waiting for the next award to open…";
+    show("waitCard");
+  });
+}
+
+async function submitVote() {
+  const nominee = $("voteSelect").value;
+  if (!nominee || !current) return;
+  const awardId = current;
+  $("voteBtn").disabled = true; $("voteErr").textContent = "";
+  try {
+    await setDoc(doc(db, "votes", me + "__" + awardId), {
+      voterId: me, awardId, nomineeId: nominee, ts: serverTimestamp(),
+    });
+    localStorage.setItem(votedKey(awardId), "1");
+    ["waitCard", "voteCard"].forEach((c) => ($(c).hidden = true));
+    $("doneCard").hidden = false;
+  } catch (e) {
+    // Either already voted (doc exists) or voting just closed
+    $("voteErr").textContent = "Vote not accepted: you may have already voted, or voting has just closed.";
+    $("voteBtn").disabled = false;
+  }
+}
+
+start();
+</script>
+</body>
+</html>

@@ -1,0 +1,185 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Admin · Members' Choice Awards</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<div class="brand"><b>Admin control</b><span id="title">Members' Choice Awards</span></div>
+<div class="wrap">
+  <div class="card" id="signinCard">
+    <p id="authStatus">Sign in with the admin Google account.</p>
+    <button id="signinBtn">Sign in with Google</button>
+  </div>
+
+  <div id="panel" hidden>
+    <div class="card">
+      <h2>Live status</h2>
+      <p><b id="joined">0</b> members joined · Phase: <b id="phase">idle</b><span id="phaseAward"></span></p>
+      <p class="small">Votes for the open award: <b id="curVotes">0</b></p>
+      <button class="ghost" id="idleBtn">Back to welcome / QR screen</button>
+    </div>
+
+    <div class="card">
+      <h2>Awards</h2>
+      <p class="small">Run each award: Open voting → Close voting → Reveal winner.</p>
+      <div id="awardList"></div>
+    </div>
+
+    <div class="card">
+      <h2>Results</h2>
+      <p class="small">Full counts (only you can see these).</p>
+      <div id="results"></div>
+    </div>
+
+    <div class="card">
+      <h2>Fix problems</h2>
+      <label for="releaseSel">Release a member's name (e.g. they changed phone)</label>
+      <select id="releaseSel"><option value="">Select member…</option></select>
+      <button class="ghost" id="releaseBtn">Release name</button>
+      <hr style="border:0;border-top:1px solid var(--line);margin:22px 0">
+      <label for="resetAwardSel">Clear votes for one award</label>
+      <select id="resetAwardSel"></select>
+      <button class="ghost" id="resetAwardBtn">Clear this award's votes</button>
+      <hr style="border:0;border-top:1px solid var(--line);margin:22px 0">
+      <p class="small">After a test run: removes all votes and all joined names.</p>
+      <button id="resetAllBtn">Reset everything</button>
+      <div class="err" id="adminErr"></div>
+    </div>
+  </div>
+</div>
+
+<script type="module">
+import { EVENT } from "./config.js";
+import { AWARDS, AWARD_BY_ID, MEMBERS, NAME_BY_ID, slug } from "./data.js";
+import {
+  db, stateRef, requireAdmin, doc, getDoc, setDoc, deleteDoc, onSnapshot, collection,
+  query, where, getDocs, writeBatch, serverTimestamp, tally,
+} from "./firebase.js";
+
+const $ = (id) => document.getElementById(id);
+$("title").textContent = EVENT.title;
+let state = { phase: "idle", round: 0 };
+let allVotes = [];
+
+requireAdmin($("signinBtn"), $("authStatus"), () => {
+  $("signinCard").hidden = true;
+  $("panel").hidden = false;
+  init();
+});
+
+async function setState(patch) {
+  $("adminErr").textContent = "";
+  try {
+    await setDoc(stateRef, { phase: "idle", round: 0, ...state, ...patch, ts: serverTimestamp() });
+  } catch (e) { $("adminErr").textContent = "Could not update: " + e.message; }
+}
+
+function init() {
+  for (const n of MEMBERS) {
+    const o = document.createElement("option"); o.value = slug(n); o.textContent = n;
+    $("releaseSel").appendChild(o);
+  }
+  for (const a of AWARDS) {
+    const o = document.createElement("option"); o.value = a.id; o.textContent = a.name;
+    $("resetAwardSel").appendChild(o);
+  }
+
+  onSnapshot(stateRef, (snap) => {
+    state = snap.exists() ? snap.data() : { phase: "idle", round: 0 };
+    $("phase").textContent = state.phase;
+    $("phaseAward").textContent = state.awardId && state.phase !== "idle" ? " · " + (AWARD_BY_ID[state.awardId]?.name || "") : "";
+    renderAwards(); renderCurrent();
+  });
+  onSnapshot(collection(db, "voters"), (snap) => { $("joined").textContent = snap.size; });
+  onSnapshot(collection(db, "votes"), (snap) => {
+    allVotes = snap.docs.map((d) => d.data());
+    renderAwards(); renderCurrent(); renderResults();
+  });
+
+  $("idleBtn").onclick = () => setState({ phase: "idle", awardId: null });
+  $("releaseBtn").onclick = async () => {
+    const id = $("releaseSel").value; if (!id) return;
+    if (!window.confirm(`Release ${NAME_BY_ID[id]}? They can then join again from a new phone. Their votes so far are kept.`)) return;
+    try { await deleteDoc(doc(db, "voters", id)); $("adminErr").textContent = "Released."; }
+    catch (e) { $("adminErr").textContent = e.message; }
+  };
+  $("resetAwardBtn").onclick = async () => {
+    const id = $("resetAwardSel").value;
+    if (!window.confirm(`Delete all votes for ${AWARD_BY_ID[id].name}?`)) return;
+    await deleteWhere("votes", where("awardId", "==", id));
+    await setState({ round: (state.round || 0) + 1 });
+  };
+  $("resetAllBtn").onclick = async () => {
+    if (!window.confirm("Delete ALL votes and ALL joined names? Use this only after a test run.")) return;
+    await deleteWhere("votes"); await deleteWhere("voters");
+    await setState({ phase: "idle", awardId: null, round: (state.round || 0) + 1 });
+    $("adminErr").textContent = "Everything reset.";
+  };
+}
+
+async function deleteWhere(col, ...filters) {
+  const snap = await getDocs(filters.length ? query(collection(db, col), ...filters) : collection(db, col));
+  let batch = writeBatch(db), n = 0;
+  for (const d of snap.docs) {
+    batch.delete(d.ref);
+    if (++n % 400 === 0) { await batch.commit(); batch = writeBatch(db); }
+  }
+  await batch.commit();
+}
+
+function votesFor(id) { return allVotes.filter((v) => v.awardId === id); }
+
+function renderCurrent() {
+  $("curVotes").textContent = state.awardId ? votesFor(state.awardId).length : 0;
+}
+
+function renderAwards() {
+  const box = $("awardList"); box.textContent = "";
+  for (const a of AWARDS) {
+    const row = document.createElement("div"); row.className = "admin-award";
+    const left = document.createElement("div");
+    const nm = document.createElement("b"); nm.textContent = `${a.emoji} ${a.name}`; left.appendChild(nm);
+    const isCur = state.awardId === a.id && state.phase !== "idle";
+    if (isCur) {
+      const t = document.createElement("span"); t.className = "tag" + (state.phase === "voting" ? " live" : "");
+      t.textContent = state.phase.toUpperCase(); left.appendChild(t);
+    }
+    const c = document.createElement("div"); c.className = "small"; c.textContent = `${votesFor(a.id).length} votes`;
+    left.appendChild(c);
+
+    const btns = document.createElement("div"); btns.className = "btns";
+    const mk = (label, patch, ghost) => {
+      const b = document.createElement("button"); b.textContent = label; if (ghost) b.className = "ghost";
+      b.onclick = () => setState(patch); btns.appendChild(b);
+    };
+    if (!(isCur && state.phase === "voting")) mk(isCur ? "Reopen" : "Open", { phase: "voting", awardId: a.id }, isCur);
+    if (isCur && state.phase === "voting") mk("Close", { phase: "closed", awardId: a.id });
+    if (isCur && (state.phase === "closed" || state.phase === "voting")) mk("Reveal", { phase: "reveal", awardId: a.id });
+    row.append(left, btns); box.appendChild(row);
+  }
+}
+
+function renderResults() {
+  const box = $("results"); box.textContent = "";
+  for (const a of AWARDS) {
+    const rows = tally({ forEach: (f) => votesFor(a.id).forEach((v) => f({ data: () => v })) });
+    const h = document.createElement("p"); h.style.margin = "14px 0 4px";
+    const b = document.createElement("b"); b.textContent = a.name; h.appendChild(b);
+    box.appendChild(h);
+    if (!rows.length) { const p = document.createElement("p"); p.className = "small"; p.textContent = "No votes yet"; box.appendChild(p); continue; }
+    const t = document.createElement("table");
+    for (const r of rows.slice(0, 8)) {
+      const tr = document.createElement("tr");
+      const td1 = document.createElement("td"); td1.textContent = NAME_BY_ID[r.id] || r.id;
+      const td2 = document.createElement("td"); td2.textContent = r.count;
+      tr.append(td1, td2); t.appendChild(tr);
+    }
+    box.appendChild(t);
+  }
+}
+</script>
+</body>
+</html>
